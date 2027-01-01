@@ -1,0 +1,113 @@
+name: Build Workerd ARM64 with system malloc
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: workerd-va39-build
+  cancel-in-progress: false
+jobs:
+  build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - name: Fetch and verify exact official source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          git init workerd
+          git -C workerd remote add origin https://github.com/cloudflare/workerd.git
+          git -C workerd fetch --depth=1 origin refs/tags/v1.20261110.1
+          git -C workerd checkout --detach FETCH_HEAD
+          test "$(git -C workerd rev-parse HEAD)" = 7303a1a93f226f1b784749e1be113b00f9033603
+          test "$(cat workerd/.bazelversion)" = 9.3.1
+          df -h
+          free -h
+      - name: Install exact verified Bazel
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/workerd-tools"
+          cd "$RUNNER_TEMP/workerd-tools"
+          curl --fail --location --silent --show-error https://github.com/bazelbuild/bazel/releases/download/9.3.1/bazel-9.3.1-linux-arm64 -o bazel
+          echo '10ba9cb76d4ee748d274dcc2981992bb12b74a203dc41a9c2eceeb8f29359366  bazel' | sha256sum --check
+          chmod 0755 bazel
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Compile the release without TCMalloc
+        working-directory: workerd
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel --version
+          bazel build --config=release_linux --strip=always --@workerd//src/workerd/server:use_tcmalloc=False --jobs=4 //src/workerd/server:workerd
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          install -m 0755 bazel-bin/src/workerd/server/workerd "$GITHUB_WORKSPACE/out/workerd"
+          cp LICENSE "$GITHUB_WORKSPACE/out/LICENSE"
+          if test -f NOTICE; then cp NOTICE "$GITHUB_WORKSPACE/out/NOTICE"; fi
+          {
+            echo "upstream_tag=v1.20261110.1"
+            echo "upstream_commit=$(git rev-parse HEAD)"
+            echo "upstream_tree=$(git rev-parse HEAD^{tree})"
+            echo "build_flags=--config=release_linux --strip=always --@workerd//src/workerd/server:use_tcmalloc=False --jobs=4 //src/workerd/server:workerd"
+            bazel --version
+            uname -a
+            getconf GNU_LIBC_VERSION
+            echo "runner_image=${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo "workflow_commit=$GITHUB_SHA"
+            echo "workflow_run=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT"
+          } > "$GITHUB_WORKSPACE/out/BUILD-INFO.txt"
+          df -h
+      - name: Verify architecture and execute a local Worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          file out/workerd
+          readelf -h out/workerd | grep -q AArch64
+          out/workerd --version | tee out/VERSION.txt
+          mkdir -p smoke
+          cat > smoke/worker.js <<'EOF'
+          addEventListener("fetch", event => event.respondWith(new Response("ok")));
+          EOF
+          cat > smoke/config.capnp <<'EOF'
+          using Workerd = import "/workerd/workerd.capnp";
+          const config :Workerd.Config = (
+            services = [(name = "main", worker = .worker)],
+            sockets = [(name = "http", address = "127.0.0.1:8080", http = (), service = "main")],
+          );
+          const worker :Workerd.Worker = (
+            serviceWorkerScript = embed "worker.js",
+            compatibilityDate = "2026-11-10",
+          );
+          EOF
+          out/workerd serve smoke/config.capnp > smoke/server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          ok=0
+          for i in $(seq 1 30); do
+            kill -0 "$pid" || { cat smoke/server.log; exit 1; }
+            if body=$(curl --fail --silent --max-time 2 http://127.0.0.1:8080/) && [ "$body" = ok ]; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ok" = 1 || { cat smoke/server.log; exit 1; }
+          echo "AArch64 binary and local HTTP isolate smoke: PASS" | tee out/SMOKE.txt
+      - name: Create checksummed artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd out; sha256sum workerd LICENSE BUILD-INFO.txt VERSION.txt SMOKE.txt > SHA256SUMS; if test -f NOTICE; then sha256sum NOTICE >> SHA256SUMS; fi)
+          mkdir -p artifact
+          tar -czf artifact/workerd-v1.20261110.1-linux-arm64-system-malloc.tar.gz -C out .
+          (cd artifact; sha256sum *.tar.gz > SHA256SUMS)
+      - name: Upload artifact
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: workerd-v1.20261110.1-linux-arm64-system-malloc
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
